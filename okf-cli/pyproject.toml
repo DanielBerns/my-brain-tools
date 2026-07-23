@@ -1,0 +1,28 @@
+[project]
+name = "okf-cli"
+version = "0.1.0"
+description = "OKF CLI utilities"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0.1",
+]
+
+[project.scripts]
+okf = "okf_cli.okf:main"
+generate_okf = "okf_cli.generate_okf:main"
+check_stale = "okf_cli.check_stale:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.3.0",
+    "pytest>=9.1.1",
+    "ruff>=0.15.22",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
