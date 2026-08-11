@@ -23,19 +23,19 @@ dev:
 	@echo "Starting both backend and frontend servers..."
 	# Run backend and frontend concurrently; kill both on Ctrl+C
 	@trap 'kill 0' SIGINT; \
-	uv run uvicorn main:app --port 8000 & \
+	uv run uvicorn brain_viewer.main:app --port 8000 & \
 	cd frontend && npm run dev -- --port 5173 & \
 	wait
 
 dev-backend:
-	uv run uvicorn main:app --port 8000
+	uv run uvicorn brain_viewer.main:app --port 8000
 
 dev-frontend:
 	cd frontend && npm run dev -- --port 5173
 
 db-update:
 	@echo "Re-ingesting documents..."
-	uv run python ingest.py
+	uv run python -m brain_viewer.ingest
 
 db-create: db-update
 

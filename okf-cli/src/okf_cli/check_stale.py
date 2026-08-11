@@ -1,13 +1,21 @@
+"""check_stale — monitors OKF bundles for git inactivity and writes log.md files."""
+
 import argparse
+import logging
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from okf_cli.logging_config import setup_logging
+
+logger = logging.getLogger(__name__)
+
 
 def run_git_log(path: Path) -> list[tuple[str, str]]:
-    """
-    Get git history for the given directory path.
-    Returns a list of tuples: (date_string, commit_message)
+    """Get git history for the given directory path.
+
+    Returns:
+        A list of tuples: (date_string, commit_message).
     """
     result = subprocess.run(
         ["git", "log", "--format=%cI|%s", "--", str(path)],
@@ -17,7 +25,7 @@ def run_git_log(path: Path) -> list[tuple[str, str]]:
     if result.returncode != 0:
         return []
 
-    logs = []
+    logs: list[tuple[str, str]] = []
     for line in result.stdout.strip().split("\n"):
         if not line:
             continue
@@ -38,18 +46,16 @@ def is_stale(logs: list[tuple[str, str]], days: int) -> bool:
 
 
 def write_log_md(path: Path, logs: list[tuple[str, str]]) -> None:
-    """
-    Generates or updates the log.md file in the given path based on Git history.
+    """Generate or update the log.md file in *path* based on Git history.
+
     Format follows OKF_SPEC.md.
     """
-    # Group logs by date (YYYY-MM-DD)
     grouped: dict[str, list[str]] = {}
     for date_str, msg in logs:
         dt = datetime.fromisoformat(date_str)
         day_str = dt.strftime("%Y-%m-%d")
         if day_str not in grouped:
             grouped[day_str] = []
-        # Avoid duplicate messages on the same day if possible, or just append
         grouped[day_str].append(msg)
 
     log_md_path = path / "log.md"
@@ -60,6 +66,8 @@ def write_log_md(path: Path, logs: list[tuple[str, str]]) -> None:
             for msg in grouped[day_str]:
                 f.write(f"* **Update**: {msg}\n")
             f.write("\n")
+
+    logger.debug("Wrote %s", log_md_path)
 
 
 def main() -> None:
@@ -72,24 +80,40 @@ def main() -> None:
     parser.add_argument(
         "--path", type=str, default=".", help="Root path of the OKF repository"
     )
+    parser.add_argument(
+        "--log-file",
+        metavar="PATH",
+        help="Optional path for a rotating log file (in addition to console output).",
+    )
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Enable DEBUG-level logging.",
+    )
     args = parser.parse_args()
 
+    log_file = Path(args.log_file) if args.log_file else None
+    setup_logging(
+        log_file=log_file,
+        level=logging.DEBUG if args.verbose else logging.INFO,
+    )
+
     root_path = Path(args.path).resolve()
-    stale_folders: list[tuple[Path, str]] = []
 
     # Verify this is a git repository
     if not (root_path / ".git").exists():
-        print(
-            "Error: The specified path is not a Git repository. Git history is required."
+        logger.error(
+            "The specified path is not a Git repository. Git history is required."
         )
         return
 
-    print(f"Scanning {root_path} for bundles...")
+    logger.info("Scanning %s for bundles...", root_path)
 
-    # Find all OKF bundles (directories containing markdown files, ignoring node_modules, etc)
     EXCLUDE_DIRS = {"scripts", "dist", "node_modules", "venv", "__pycache__"}
+    stale_folders: list[tuple[Path, str]] = []
 
-    # We collect all unique directories containing markdown files
+    # Collect all unique directories containing markdown files
     md_dirs: set[Path] = set()
     for md_file in root_path.rglob("*.md"):
         if md_file.name == "log.md":
@@ -103,20 +127,18 @@ def main() -> None:
         if not logs:
             continue
 
-        # Generate the log.md based on git history
         write_log_md(dirpath, logs)
 
-        # Check if the folder is stale
         if is_stale(logs, args.days):
             stale_folders.append((dirpath, logs[0][0] if logs else "No history"))
 
     if stale_folders:
-        print(f"\n--- Stale Bundles (No updates in {args.days} days) ---")
+        logger.warning("Stale bundles (no updates in %d days):", args.days)
         for folder, last_date in stale_folders:
             rel = folder.relative_to(root_path)
-            print(f"- {rel} (Last update: {last_date})")
+            logger.warning("  - %s (Last update: %s)", rel, last_date)
     else:
-        print(f"\nNo stale bundles found older than {args.days} days.")
+        logger.info("No stale bundles found older than %d days.", args.days)
 
 
 if __name__ == "__main__":

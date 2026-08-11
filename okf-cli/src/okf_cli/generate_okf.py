@@ -1,143 +1,212 @@
-from datetime import datetime, timezone
+"""generate_okf — programmatically generates OKF index.md files for bundles."""
+
+import argparse
+import logging
 from pathlib import Path
 
-brain_dir = Path("/home/dberns/Projects/github/DanielBerns/my-brain")
-people_dir = brain_dir / "personal" / "people"
-projects_dir = brain_dir / "personal" / "projects"
+from okf_cli.logging_config import setup_logging
+from okf_cli.okf import parse_markdown_file
+
+logger = logging.getLogger(__name__)
+
+# Reserved filenames that should not appear as concept entries in an index.
+_RESERVED_FILENAMES = {"index.md", "log.md"}
 
 
-def generate_frontmatter(
-    type_name: str, title: str, description: str, tags: list[str]
-) -> str:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    tags_str = ", ".join(tags)
-    return f"""---
-type: {type_name}
-title: {title}
-description: {description}
-tags: [{tags_str}]
-timestamp: {now}
----
-"""
+def _collect_md_entries(directory: Path) -> list[tuple[str, str]]:
+    """Return (relative_link, description) pairs for non-reserved .md files."""
+    entries: list[tuple[str, str]] = []
+    for filepath in sorted(directory.iterdir()):
+        if not filepath.is_file() or filepath.suffix != ".md":
+            continue
+        if filepath.name in _RESERVED_FILENAMES:
+            continue
+
+        frontmatter, _ = parse_markdown_file(filepath)
+        default_title = (
+            filepath.stem.replace("-", " ").replace("_", " ").title()
+        )
+        title = frontmatter.get("title", default_title)
+        description = frontmatter.get("description", "")
+        link = filepath.name
+
+        entry_text = f"[{title}]({link})"
+        if description:
+            entry_text += f" - {description}"
+        entries.append((link, entry_text))
+
+    return entries
+
+
+def _collect_subdir_entries(directory: Path) -> list[tuple[str, str]]:
+    """Return (relative_link, description) pairs for subdirectories."""
+    entries: list[tuple[str, str]] = []
+    for child in sorted(directory.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+
+        title = child.name.replace("-", " ").replace("_", " ").title()
+        description = ""
+
+        # Try to read description from the subdirectory's own index.md
+        sub_index = child / "index.md"
+        if sub_index.exists():
+            frontmatter, _ = parse_markdown_file(sub_index)
+            title = frontmatter.get("title", title)
+            description = frontmatter.get("description", "")
+
+        link = f"{child.name}/"
+        entry_text = f"[{title}]({link})"
+        if description:
+            entry_text += f" - {description}"
+        entries.append((link, entry_text))
+
+    return entries
+
+
+def _links_already_present(body: str, entries: list[tuple[str, str]]) -> set[str]:
+    """Return the set of relative links that are already referenced in the body."""
+    present: set[str] = set()
+    for link, _ in entries:
+        # Match both (link) and (./link) forms
+        if f"]({link})" in body or f"](/{link})" in body or f"](.\u002f{link})" in body:
+            present.add(link)
+    return present
+
+
+def _generate_bundle_index(directory: Path) -> None:
+    """Create or update an OKF index.md for *directory*.
+
+    If the index.md already exists, new links for markdown files and
+    subdirectories that are not yet referenced are appended.  If it does
+    not exist, a fresh index conforming to OKF §6 is written.
+    """
+    index_path = directory / "index.md"
+
+    md_entries = _collect_md_entries(directory)
+    subdir_entries = _collect_subdir_entries(directory)
+
+    if index_path.exists():
+        # --- update mode: append missing links ---
+        existing_content = index_path.read_text(encoding="utf-8")
+        _, body = parse_markdown_file(index_path)
+
+        present = _links_already_present(body, md_entries + subdir_entries)
+
+        new_md = [(link, text) for link, text in md_entries if link not in present]
+        new_dirs = [
+            (link, text)
+            for link, text in subdir_entries
+            if link not in present
+        ]
+
+        if not new_md and not new_dirs:
+            logger.info("Index %s is already up to date.", index_path)
+            return
+
+        additions: list[str] = []
+        if new_md:
+            additions.append("\n# Documents\n")
+            for _, text in new_md:
+                additions.append(f"* {text}")
+
+        if new_dirs:
+            additions.append("\n# Subdirectories\n")
+            for _, text in new_dirs:
+                additions.append(f"* {text}")
+
+        updated = existing_content.rstrip() + "\n" + "\n".join(additions) + "\n"
+        index_path.write_text(updated, encoding="utf-8")
+        total_new = len(new_md) + len(new_dirs)
+        logger.info(
+            "Updated %s with %d new entries.", index_path, total_new
+        )
+
+    else:
+        # --- create mode: write a new index.md from scratch ---
+        title = directory.name.replace("-", " ").replace("_", " ").title()
+        lines = [f"# {title}\n"]
+
+        if md_entries:
+            lines.append("\n# Documents\n")
+            for _, text in md_entries:
+                lines.append(f"* {text}")
+
+        if subdir_entries:
+            lines.append("\n# Subdirectories\n")
+            for _, text in subdir_entries:
+                lines.append(f"* {text}")
+
+        index_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        logger.info("Created %s", index_path)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate OKF-compliant index.md files for knowledge bundles. "
+            "Creates a new index or updates an existing one with links to "
+            "markdown files and subdirectories."
+        ),
+    )
+    parser.add_argument(
+        "brain_dir",
+        type=Path,
+        help="Root directory of the knowledge bundle to index.",
+    )
+    parser.add_argument(
+        "--recursive",
+        "-r",
+        action="store_true",
+        help="Recursively generate index.md files for all subdirectories.",
+    )
+    parser.add_argument(
+        "--log-file",
+        metavar="PATH",
+        help="Optional path for a rotating log file.",
+    )
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Enable DEBUG-level logging.",
+    )
+    return parser
 
 
 def main() -> None:
-    # 1. Generate People index.md
-    if not people_dir.exists():
-        print(f"Directory {people_dir} does not exist, skipping.")
-        return
+    parser = _build_parser()
+    args = parser.parse_args()
 
-    people_dirs = sorted([d for d in people_dir.iterdir() if d.is_dir()])
-    people_index_path = people_dir / "index.md"
-    with people_index_path.open("w") as f:
-        f.write(
-            "# People\n\nDirectory of individuals and their associated documents.\n\n"
-        )
-        for d in people_dirs:
-            title = d.name.replace("_", " ").title()
-            f.write(f"* [{title}]({d.name}/index.md)\n")
-
-    # 2. Generate each person's index.md
-    for d in people_dirs:
-        title = d.name.replace("_", " ").title()
-        path = d / "index.md"
-        frontmatter = generate_frontmatter(
-            "Person", title, f"Information and documents for {title}.", ["person"]
-        )
-        with path.open("w") as f:
-            f.write(frontmatter + "\n# Assets\n\n")
-
-            info_path = d / "info.md"
-            if info_path.exists():
-                f.write("* [info.md](./info.md)\n")
-
-            assets_dir = d / "assets"
-            if assets_dir.exists():
-                for asset in sorted(assets_dir.iterdir()):
-                    f.write(f"* [{asset.name}](assets/{asset.name})\n")
-
-            la_perla_assets_dir = d / "la_perla_assets"
-            if la_perla_assets_dir.exists():
-                f.write("\n# La Perla Assets\n\n")
-                for asset in sorted(la_perla_assets_dir.iterdir()):
-                    f.write(f"* [{asset.name}](la_perla_assets/{asset.name})\n")
-
-    # 3. Generate Spanish Citizenship Project index.md
-    sc_dir = projects_dir / "spanish_citizenship"
-    sc_dir.mkdir(parents=True, exist_ok=True)
-    sc_index_path = sc_dir / "index.md"
-    sc_frontmatter = generate_frontmatter(
-        "Project",
-        "Spanish Citizenship (LMD)",
-        "General remarks and details for the Spanish citizenship process (Ley de Memoria Democrática).",
-        ["project", "immigration", "spain"],
+    log_file = Path(args.log_file) if args.log_file else None
+    setup_logging(
+        log_file=log_file,
+        level=logging.DEBUG if args.verbose else logging.INFO,
     )
-    with sc_index_path.open("w") as f:
-        f.write(sc_frontmatter + "\n")
-        f.write(
-            "This project tracks the application process for Spanish citizenship under the Ley de Memoria Democrática (LMD).\n\n"
-        )
-        f.write("# General Forms and Shared Documents\n\n")
-        f.write(
-            "General forms and instructions are stored here. Individual documents (like birth certificates and Anexos) are distributed to each applicant's personal folder.\n\n"
-        )
-        assets_dir = sc_dir / "assets"
-        if assets_dir.exists():
-            for asset in sorted(assets_dir.iterdir()):
-                f.write(f"* [{asset.name}](assets/{asset.name})\n")
 
-        f.write("\n# Applicants\n\n")
-        f.write(
-            "* [Gabriel Alejandro Berns](/personal/people/berns_gabriel_alejandro/index.md)\n"
-        )
-        f.write("* [Maria Lara Berns](/personal/people/berns_maria_lara/index.md)\n")
-        f.write(
-            "* [Mariana Veronica Whitty](/personal/people/whitty_mariana_veronica/index.md)\n"
-        )
-        f.write(
-            "* [Virginia Cristina Whitty](/personal/people/whitty_virginia_cristina/index.md)\n"
-        )
-        f.write("* [Gustavo Whitty](/personal/people/whitty_gustavo/index.md)\n")
-        f.write(
-            "* [Julian Matias Whitty](/personal/people/whitty_julian_matias/index.md)\n"
-        )
+    brain_dir: Path = args.brain_dir.resolve()
 
-    # 4. Generate La Perla Project index.md
-    lp_dir = projects_dir / "la_perla"
-    lp_dir.mkdir(parents=True, exist_ok=True)
-    lp_index_path = lp_dir / "index.md"
-    lp_frontmatter = generate_frontmatter(
-        "Project",
-        "La Perla Business",
-        "General remarks and details for the La Perla business.",
-        ["project", "business", "la_perla"],
-    )
-    with lp_index_path.open("w") as f:
-        f.write(lp_frontmatter + "\n")
-        f.write("This project tracks assets and information related to La Perla.\n\n")
-        f.write(
-            "The raw assets and logo files are stored in [Virginia Cristina Whitty's folder](/personal/people/whitty_virginia_cristina/index.md#la-perla-assets).\n"
-        )
+    if not brain_dir.exists() or not brain_dir.is_dir():
+        logger.error("Directory %s does not exist or is not a directory.", brain_dir)
+        raise SystemExit(1)
 
-    # 5. Generate Miscellaneous Assets Index
-    assets_index_path = brain_dir / "personal" / "assets_index.md"
-    with assets_index_path.open("w") as f:
-        f.write("# Miscellaneous Assets Index\n\n")
-        f.write(
-            "Index of individual files and assets found in personal folders that might be of interest (e.g., rentals, standalone documents).\n\n"
-        )
+    if args.recursive:
+        # Walk bottom-up so child indexes are written before their parents
+        # can discover them.
+        dirs_to_process: list[Path] = []
+        for dirpath in brain_dir.rglob("*"):
+            if dirpath.is_dir() and not any(
+                part.startswith(".") for part in dirpath.relative_to(brain_dir).parts
+            ):
+                dirs_to_process.append(dirpath)
 
-        for d in people_dirs:
-            assets_dir = d / "assets"
-            if assets_dir.exists():
-                for asset in sorted(assets_dir.iterdir()):
-                    # Exclude standard LMD forms/citizenship scans if we want to highlight "miscellaneous"
-                    # but for now we list non-PDF/non-image text files or files with specific keywords.
-                    if asset.name.endswith(".txt") or "alquiler" in asset.name.lower():
-                        title = d.name.replace("_", " ").title()
-                        f.write(
-                            f"* **{title}**: [{asset.name}](/personal/people/{d.name}/assets/{asset.name})\n"
-                        )
+        # Sort by depth (deepest first) for bottom-up processing.
+        dirs_to_process.sort(key=lambda p: len(p.parts), reverse=True)
+        for d in dirs_to_process:
+            _generate_bundle_index(d)
+
+    # Always process the root directory itself.
+    _generate_bundle_index(brain_dir)
 
 
 if __name__ == "__main__":
